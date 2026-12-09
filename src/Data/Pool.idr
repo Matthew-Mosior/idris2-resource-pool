@@ -133,6 +133,62 @@ isStale :  Clock Duration
 isStale ttl now (MkEntry _ lastused) =
   timeDifference now lastused > ttl
 
+||| Release one unit of resource creation capacity.
+|||
+||| Behavior:
+||| - If a live waiter exists, transfer the creation slot
+|||   directly to that waiter via `Create`.
+||| - Otherwise, increment the available creation capacity.
+||| - Cancelled waiters are skipped and their tombstones
+|||   are removed.
+|||
+||| Concurrency:
+||| - Waiter selection and capacity accounting occur in a
+|||   single CAS transition.
+||| - Wake effects are executed only after successful CAS.
+||| - No IO occurs during CAS evaluation.
+|||
+||| Notes:
+||| - This function deliberately does not use `casWithEffects`
+|||   to avoid mutual recursion with `runEffects`.
+||| - The caller must own a creation slot being released.
+|||
+private
+releaseCapacity :  Stripe1 World a
+                -> F1' World
+releaseCapacity (MkStripe1 striperef) t =
+  let wake # t := casupdate1 striperef step t
+    in case wake of
+         Nothing =>
+           () # t
+         Just ch =>
+           ioToF1 (channelPut ch Create) t
+  where
+    step :  Stripe a
+         -> (Stripe a, Maybe (Channel (WakeResult a)))
+    step stripe =
+      let (mw, MkStripe available cache queue queuer nextid cancelled) =
+            dequeueStripe stripe
+        in case mw of
+             Nothing =>
+               ( MkStripe (S available)
+                          cache
+                          queue
+                          queuer
+                          nextid
+                          cancelled
+               , Nothing
+               )
+             Just (MkWaiter _ wake) =>
+               ( MkStripe available
+                          cache
+                          queue
+                          queuer
+                          nextid
+                          cancelled
+               , Just wake
+               )
+
 ||| Execute `Stripe a` effects after CAS commit.
 |||
 ||| This is the only place IO is performed for Stripe transitions.
@@ -155,6 +211,18 @@ runEffects (stripeid, (MkStripe1 striperef)) effects t =
          effectserrs' =>
            Left effectserrs' # t
   where
+    ||| Free a resource and release its creation capacity.
+    |||
+    ||| Capacity is released only after the resource's
+    ||| destruction callback completes.
+    |||
+    freeAndRelease :  Stripe1 World a
+                   -> (a -> IO ())
+                   -> a
+                   -> F1' World
+    freeAndRelease stripe free val t =
+      let () # t := ioToF1 (free val) t
+        in releaseCapacity stripe t
     runEffect :  (Nat, Stripe1 World a)
               -> StripeEffect a
               -> F1 World (Either (List StripeError) ())
@@ -166,8 +234,8 @@ runEffects (stripeid, (MkStripe1 striperef)) effects t =
     runEffect _                                 (WakeMany pairs)          t =
       let () # t := traverse1_ (\(ch,val) => ioToF1 (channelPut ch val)) pairs t
         in Right () # t
-    runEffect _                                 (FreeMany free xs)        t =
-      let () # t := traverse1_ (\x => ioToF1 (free x)) xs t
+    runEffect (_, stripe)                       (FreeMany free xs)        t =
+      let () # t := traverse1_ (freeAndRelease stripe free) xs t
         in Right () # t
     runEffect (stripeid, (MkStripe1 striperef)) (InsertWithTimestamp val) t =
       let monotonicnow # t := ioToF1 (runElinIO grabMonotonicTime) t
@@ -244,9 +312,143 @@ setPoolLabel :  String
 setPoolLabel label pc =
   { poolconfiglabel := label } pc
 
+||| Construct a timestamped StripeError.
+|||
+||| If CLOCK_REALTIME cannot be retrieved, retain both
+||| the original error and the clock retrieval error.
+|||
+private
+mkStripeErrors :  Nat
+               -> String
+               -> String
+               -> F1 World (List StripeError)
+mkStripeErrors stripeid fnname err t =
+  let realtimenow # t := ioToF1 (runElinIO grabRealTime) t
+    in case realtimenow of
+         Left clockerr =>
+           [ MkStripeError stripeid fnname (show clockerr) Nothing
+           , MkStripeError stripeid fnname err Nothing
+           ] # t
+         Right now     =>
+           [MkStripeError stripeid fnname err (Just now)] # t
+
 --------------------------------------------------------------------------------
 --          Resource Management
 --------------------------------------------------------------------------------
+
+||| Deliver a value to a `Stripe a` state.
+|||
+||| This function:
+||| - Updates Stripe state
+||| - Emits wake effects
+|||
+||| Invariants:
+||| - Each wake corresponds to a committed state transition.
+||| - Queue ordering is preserved.
+||| - No side effects occur during evaluation.
+|||
+export
+signal :  Stripe a
+       -> WakeResult a
+       -> StripeStep a
+signal stripe result =
+  let (mw, MkStripe available cache queue queuer nextid cancelled) =
+        dequeueStripe stripe
+    in case mw of
+         Nothing =>
+           case result of
+             Deliver val =>
+               MkStripeStep
+                 (MkStripe available
+                           cache
+                           queue
+                           queuer
+                           nextid
+                           cancelled)
+                 [InsertWithTimestamp val]
+             Create =>
+               MkStripeStep
+                 (MkStripe (S available)
+                           cache
+                           queue
+                           queuer
+                           nextid
+                           cancelled)
+                 [None]
+             Cancelled =>
+               MkStripeStep
+                 (MkStripe available
+                           cache
+                           queue
+                           queuer
+                           nextid
+                           cancelled)
+                 [None]
+         Just (MkWaiter _ wake) =>
+           MkStripeStep
+             (MkStripe available
+                       cache
+                       queue
+                       queuer
+                       nextid
+                       cancelled)
+             [Wake wake result]
+
+||| Restore one unit of available capacity in the `Stripe a`.
+|||
+||| Behavior:
+||| - Increments `available` by 1.
+||| - Does not modify cache or queue.
+||| - Emits no effects.
+|||
+||| Used when resource creation fails after capacity was reserved.
+|||
+||| Guarantees:
+||| - Atomic under CAS.
+||| - No IO performed.
+||| - Safe under contention.
+|||
+||| Restore or transfer one unit of resource creation capacity.
+|||
+||| If a live waiter exists, transfer the reserved capacity
+||| directly to that waiter.
+|||
+||| Otherwise, restore the capacity to the Stripe.
+||| Restore one unit of resource creation capacity.
+|||
+||| Behavior:
+||| - If a live waiter exists, transfer the creation slot
+|||   directly to that waiter via `Create`.
+||| - Otherwise, increment the available creation capacity.
+|||
+||| Used when resource creation fails after capacity was
+||| reserved or when an existing resource is destroyed.
+|||
+||| Guarantees:
+||| - Atomic capacity accounting under CAS.
+||| - Cancelled waiters are skipped.
+||| - Wake effects execute only after successful CAS.
+|||
+export
+restoreSize :  (Nat, Stripe1 World a)
+            -> F1 World (Either (List StripeError) ())
+restoreSize (_, stripe) t =
+  let () # t := releaseCapacity stripe t
+    in Right () # t
+
+||| Create a resource using previously reserved capacity.
+|||
+||| Restore the reserved capacity if resource creation aborts.
+|||
+private
+createWithCleanup :  PoolConfig a
+                  -> (Nat, Stripe1 World a)
+                  -> Elin World [Errno] a
+createWithCleanup (MkPoolConfig createResource _ _ _ _ _) stripe =
+  onAbort (liftIO createResource)
+          (do _ <- runIO (restoreSize stripe)
+              liftIO (pure ())
+          )
 
 ||| Create a new striped resource pool.
 |||
@@ -541,37 +743,39 @@ getLocalPool pool@(MkPool1 _ localpools) t =
                 Nothing
         in Just $ x - (quotInt x y) * y
 
-||| Deliver a value to a `Stripe a` state.
+||| Publish a timestamped resource to a Stripe.
 |||
-||| This function:
-||| - Updates Stripe state
-||| - Emits wake effects
+||| If a live waiter exists, transfer the resource directly
+||| to that waiter. Otherwise, insert it into the cache.
 |||
-||| Invariants:
-||| - Each wake corresponds to a committed state transition.
-||| - Queue ordering is preserved.
-||| - No side effects occur during evaluation.
+||| Neither operation modifies the remaining creation budget.
 |||
-export
-signal :  Stripe a
-       -> WakeResult a
-       -> StripeStep a
-signal stripe@(MkStripe available cache queue queuer nextid cancelled) result =
-  let (mw, MkStripe available' cache' queue' queuer' nextid' cancelled') = dequeueStripe stripe
-      Just (MkWaiter _ wake)                                             = mw
-        | Nothing =>
-            case result of
-              Deliver val            =>
-                MkStripeStep (MkStripe (S available') cache' queue' queuer' nextid' cancelled')
-                             [InsertWithTimestamp val]
-              Create                 =>
-                MkStripeStep (MkStripe available' cache' queue' queuer' nextid' cancelled')
-                             [None]
-              Cancelled              =>
-                MkStripeStep (MkStripe available' cache' queue' queuer' nextid' cancelled')
-                             [None]
-    in MkStripeStep (MkStripe available' cache' queue' queuer' nextid' cancelled')
-                    [Wake wake result]
+private
+publishResource :  Stripe a
+                -> Entry a
+                -> StripeStep a
+publishResource stripe entry@(MkEntry val _) =
+  let (mw, MkStripe available cache queue queuer nextid cancelled) =
+        dequeueStripe stripe
+    in case mw of
+         Nothing =>
+           MkStripeStep
+             (MkStripe available
+                       (entry :: cache)
+                       queue
+                       queuer
+                       nextid
+                       cancelled)
+             [None]
+         Just (MkWaiter _ wake) =>
+           MkStripeStep
+             (MkStripe available
+                       cache
+                       queue
+                       queuer
+                       nextid
+                       cancelled)
+             [Wake wake (Deliver val)]
 
 ||| Block until a resource is delivered to this waiter.
 |||
@@ -678,8 +882,8 @@ destroyResource (stripeid, (MkStripe1 striperef)) t =
   where
     destroy' :  (Nat, Stripe1 World a)
              -> F1 World (Either (List StripeError) ())
-    destroy' (stripeid, (MkStripe1 striperef)) t =
-      casWithEffects (stripeid, (MkStripe1 striperef)) (\stripe => signal stripe Create) t
+    destroy' stripe t =
+      restoreSize stripe t
     destroy :  MCancel (Elin World)
             => (Nat, Stripe1 World a)
             -> Elin World [Errno] (Either (List StripeError) ())
@@ -887,33 +1091,6 @@ destroyAllResources (MkPool1 (MkPoolConfig _ freeresource _ _ _ _) _) localpools
                 Left errs # t
         in go o j arr t
 
-||| Restore one unit of available capacity in the `Stripe a`.
-|||
-||| Behavior:
-||| - Increments `available` by 1.
-||| - Does not modify cache or queue.
-||| - Emits no effects.
-|||
-||| Used when resource creation fails after capacity was reserved.
-|||
-||| Guarantees:
-||| - Atomic under CAS.
-||| - No IO performed.
-||| - Safe under contention.
-|||
-export
-restoreSize :  (Nat, Stripe1 World a)
-            -> F1 World (Either (List StripeError) ())
-restoreSize (stripeid, (MkStripe1 striperef)) t =
-  casWithEffects (stripeid, (MkStripe1 striperef)) step t
-  where
-    step :  Stripe a
-         -> StripeStep a
-    step (MkStripe available cache queue queuer nextid cancelled) =
-      MkStripeStep
-        (MkStripe (S available) cache queue queuer nextid cancelled)
-        [None]
-
 ||| Acquire a resource from the `Pool1 World n a`.
 |||
 ||| Behavior:
@@ -1100,14 +1277,6 @@ takeResource pool@(MkPool1 poolconfig@(MkPoolConfig _ free ttl _ _ _) localpools
               in Left (Right newerrors) # t
       newerrors                                                       := [MkStripeError stripeid "Data.Pool.takeResource" (show err) (Just realtimenow')]
     in Left (Right newerrors) # t
-  where
-    createWithCleanup :  PoolConfig a
-                      -> (Nat, Stripe1 World a)
-                      -> Elin World [Errno] a
-    createWithCleanup (MkPoolConfig createResource _ _ _ _ _) (stripeid, stripe) =
-      onAbort (liftIO createResource) ( do _ <- runIO (restoreSize (stripeid, stripe))
-                                           liftIO (pure ())
-                                      )
 
 ||| Safely acquire and use a resource from the pool.
 |||
@@ -1264,28 +1433,19 @@ tryTakeResource pool@(MkPool1 _ localpools) t =
                 Left (Right stripeerrs) # t
           -- attempt fast-path only
           res                                                         # t :=
-            casupdate1 striperef (\(MkStripe available cache queue queuer nextid cancelled) =>
-                                    case (available == 0, cache) of
-                                      -- no capacity, do nothing
-                                      (True, _)                    =>
-                                        ( MkStripe available cache queue queuer nextid cancelled
-                                        , Nothing
-                                        )
-                                      -- cache hit, consume
-                                      (False, MkEntry v _ :: rest) =>
-                                        ( MkStripe available
-                                                   rest
-                                                   queue
-                                                   queuer
-                                                   nextid
-                                                   cancelled
-                                        , Just v
-                                        )
-                                      -- available > 0, but cache empty
-                                      (False, [])                  =>
-                                        ( MkStripe available cache queue queuer nextid cancelled
-                                        , Nothing
-                                        )
+            casupdate1 striperef (\stripe@(MkStripe available cache queue queuer nextid cancelled) =>
+                                  case cache of
+                                     [] =>
+                                       (stripe, Nothing)
+                                     MkEntry v _ :: rest =>
+                                       ( MkStripe available
+                                                  rest
+                                                  queue
+                                                  queuer
+                                                  nextid
+                                                  cancelled
+                                       , Just v
+                                       )
                                  ) t
           Just v                                                          := res
             | Nothing =>
@@ -1397,3 +1557,168 @@ tryWithResource pool@(MkPool1 _ localpools) f t =
               | Left stripeerrs =>
                   pure (Left (Right stripeerrs))
         pure (Right (Just res'''))
+
+||| Attempt to reserve one unit of resource creation capacity.
+|||
+||| Returns False when the stripe has no remaining creation
+||| capacity.
+|||
+private
+reserveCapacity :  Stripe1 World a
+                -> F1 World Bool
+reserveCapacity (MkStripe1 striperef) t =
+  casupdate1 striperef
+    (\stripe@(MkStripe available cache queue queuer nextid cancelled) =>
+      case available of
+        Z   =>
+          (stripe, False)
+        S k =>
+          ( MkStripe k
+                     cache
+                     queue
+                     queuer
+                     nextid
+                     cancelled
+          , True
+          )
+    ) t
+
+||| Prime a Stripe by creating one additional resource.
+|||
+||| Returns:
+||| - Right True if a resource was successfully created.
+||| - Right False if no creation capacity was available.
+||| - Left errors if priming failed.
+|||
+||| Existing cached resources are not consumed.
+||| No waiter is enqueued by this operation.
+|||
+private
+primeStripe :  PoolConfig a
+            -> (Nat, Stripe1 World a)
+            -> F1 World (Either (List StripeError) Bool)
+primeStripe cfg stripe@(stripeid, _) t =
+  let res # t := ioToF1 (runElinIO (primeStripe' cfg stripe)) t
+    in case res of
+         Right res' =>
+           res' # t
+         Left err   =>
+           let errs # t :=
+                 mkStripeErrors stripeid
+                                "Data.Pool.primeStripe"
+                                (show err)
+                                t
+             in Left errs # t
+  where
+    primeStripe' :  MCancel (Elin World)
+                 => PoolConfig a
+                 -> (Nat, Stripe1 World a)
+                 -> Elin World [Errno] (Either (List StripeError) Bool)
+    primeStripe' cfg stripe@(stripeid, stripe1) =
+      uncancelable $ \_ => do
+        reserved <- runIO (reserveCapacity stripe1)
+        case reserved of
+          False =>
+            pure (Right False)
+          True  => do
+            val <- createWithCleanup cfg stripe
+            now <- liftIO (runElinIO grabMonotonicTime)
+            case now of
+              Left err   => do
+                liftIO (freeresource cfg val)
+                restored <- runIO (restoreSize stripe)
+                errs     <- runIO ( mkStripeErrors stripeid
+                                      "Data.Pool.primeStripe"
+                                      (show err)
+                                  )
+                case restored of
+                  Left restoreerrs =>
+                    pure (Left (errs ++ restoreerrs))
+                  Right ()         =>
+                    pure (Left errs)
+              Right now' => do
+                published <- runIO
+                  (casWithEffects stripe
+                    (\s => publishResource s (MkEntry val now')))
+                case published of
+                  Left errs =>
+                    pure (Left errs)
+                  Right ()  =>
+                    pure (Right True)
+
+||| Prime the Pool by creating up to count additional resources.
+|||
+||| Resources are distributed across stripes in rounds.
+||| Each round attempts to create one resource per stripe.
+|||
+||| Returns the number of resources successfully created.
+|||
+||| Priming stops when:
+||| - The requested count is reached.
+||| - No stripe has remaining creation capacity.
+||| - A resource creation or publication error occurs.
+|||
+||| Successfully published resources are retained if a later
+||| priming operation fails.
+|||
+export
+primePoolN :  {n : Nat}
+           -> Nat
+           -> Pool1 World n a
+           -> F1 World (Either (List StripeError) Nat)
+primePoolN count (MkPool1 cfg localpools) t =
+  go count count t
+  where
+    primeRound :  (o, x : Nat)
+               -> {auto v : Ix x n}
+               -> {auto 0 prf : LTE o $ ixToNat v}
+               -> Nat
+               -> MArray World n (LocalPool1 World a)
+               -> F1 World (Either (List StripeError) Nat)
+    primeRound o Z     remaining _   t =
+      Right remaining # t
+    primeRound o (S j) Z         _   t =
+      Right Z # t
+    primeRound o (S j) (S k)     arr t =
+      let MkLocalPool1 stripeid stripe # t := getIx arr j t
+          primed                      # t :=
+            primeStripe cfg (stripeid, stripe) t
+        in case primed of
+             Left errs   =>
+               Left errs # t
+             Right True  =>
+               primeRound o j k arr t
+             Right False =>
+               primeRound o j (S k) arr t
+    go :  Nat
+       -> Nat
+       -> F1 World (Either (List StripeError) Nat)
+    go Z        remaining t =
+      Right (minus count remaining) # t
+    go (S fuel) Z         t =
+      Right count # t
+    go (S fuel) remaining t =
+      let res # t := primeRound 0 n remaining localpools t
+        in case res of
+             Left errs        =>
+               Left errs # t
+             Right remaining' =>
+               case remaining' == remaining of
+                 True  =>
+                   Right (minus count remaining') # t
+                 False =>
+                   go fuel remaining' t
+
+||| Prime the Pool to its remaining resource creation capacity.
+|||
+||| When called immediately after newPool, eagerly initializes
+||| the entire Pool.
+|||
+||| Returns the number of resources successfully created.
+|||
+export
+primePool :  {n : Nat}
+          -> Pool1 World n a
+          -> F1 World (Either (List StripeError) Nat)
+primePool pool@(MkPool1 cfg _) =
+  primePoolN (fst (poolmaxresources cfg)) pool

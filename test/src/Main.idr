@@ -5,6 +5,7 @@ import DestroyAllResources
 import FIFO
 import IdleCleanup
 import MaxResourcesBound
+import Priming
 import ResourceLocality
 import StripeLocality
 import WaiterResume
@@ -20,4 +21,5 @@ main = do
   () <- test_fifo
   () <- test_stripeLocality
   () <- test_resourceLocality
-  test_wakeCreateHandoff
+  () <- test_wakeCreateHandoff
+  test_priming
