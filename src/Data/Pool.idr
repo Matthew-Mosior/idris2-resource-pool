@@ -332,6 +332,25 @@ mkStripeErrors stripeid fnname err t =
          Right now     =>
            [MkStripeError stripeid fnname err (Just now)] # t
 
+||| Construct a timestamped Pool1Error.
+|||
+||| If CLOCK_REALTIME cannot be retrieved, retain both
+||| the original error and the clock retrieval error.
+|||
+private
+mkPool1Errors :   String
+               -> String
+               -> F1 World (List Pool1Error)
+mkPool1Errors fnname err t =
+  let realtimenow # t := ioToF1 (runElinIO grabRealTime) t
+    in case realtimenow of
+         Left clockerr =>
+           [ MkPool1Error fnname (show clockerr) Nothing
+           , MkPool1Error fnname err Nothing
+           ] # t
+         Right now     =>
+           [MkPool1Error fnname err (Just now)] # t
+
 --------------------------------------------------------------------------------
 --          Resource Management
 --------------------------------------------------------------------------------
@@ -553,14 +572,9 @@ newPool numstripes pc@(MkPoolConfig create free cachettl (maxres ** prfmaxres) _
     saturateLocalPools o (S j) resources arr t =
       case lookup j resources of
         Nothing       =>
-          let realtimenow    # t := ioToF1 (runElinIO grabRealTime) t
-              Right realtimenow' := realtimenow
-                | Left realtimenowerr =>
-                    let newerrors := [ MkPool1Error "Data.Pool.newPool.saturatePools" (show realtimenowerr) Nothing
-                                     , MkPool1Error "Data.Pool.newPool.saturatePools" "impossible index" Nothing
-                                     ]
-                      in Left newerrors # t
-              newerrors := [MkPool1Error "Data.Pool.newPool.saturatePools" "impossible index" (Just realtimenow')]
+          let newerrors # t := mkPool1Errors "Data.Pool.newPool.saturateLocalPools"
+                                             "impossible index"
+                                             t
             in Left newerrors # t
         Just resource =>
           let striperef  # t := ref1 ( MkStripe resource
@@ -574,14 +588,9 @@ newPool numstripes pc@(MkPoolConfig create free cachettl (maxres ** prfmaxres) _
               localpool      := MkLocalPool1 j striperef1
               Just j'        := tryNatToFin j
                 | Nothing =>
-                    let realtimenow    # t := ioToF1 (runElinIO grabRealTime) t
-                        Right realtimenow' := realtimenow
-                          | Left realtimenowerr =>
-                              let newerrors := [ MkPool1Error "Data.Pool.newPool.saturatePools" (show realtimenowerr) Nothing
-                                               , MkPool1Error "Data.Pool.newPool.saturatePools" "couldn't convert Nat to Fin" Nothing
-                                               ]
-                                in Left newerrors # t
-                        newerrors := [MkPool1Error "Data.Pool.newPool.saturatePools" "couldn't convert Nat to Fin" (Just realtimenow')]
+                    let newerrors # t := mkPool1Errors "Data.Pool.newPool.saturateLocalPools"
+                                                       "couldn't convert Nat to Fin"
+                                                       t
                       in Left newerrors # t
               ()         # t := set arr j' localpool t
             in saturateLocalPools o j resources arr t
@@ -664,25 +673,15 @@ getLocalPool pool@(MkPool1 _ localpools) t =
           sid'        := remInt sid (cast {to=Int} n)
           Just sid''  := sid'
             | Nothing =>
-                let realtimenow    # t := ioToF1 (runElinIO grabRealTime) t
-                    Right realtimenow' := realtimenow
-                      | Left realtimenowerr =>
-                          let newerrors := [ MkPool1Error "Data.Pool.getLocalPool" (show realtimenowerr) Nothing
-                                           , MkPool1Error "Data.Pool.getLocalPool" "division by zero" Nothing
-                                           ]
-                            in Left newerrors # t
-                    newerrors := [MkPool1Error "Data.Pool.getLocalPool" "division by zero" (Just realtimenow')]
+                let newerrors # t := mkPool1Errors "Data.Pool.getLocalPool"
+                                                   "division by zero"
+                                                   t
                   in Left newerrors # t
           Just sid''' := tryNatToFin (cast {to=Nat} sid'')
             | Nothing =>
-                let realtimenow    # t := ioToF1 (runElinIO grabRealTime) t
-                    Right realtimenow' := realtimenow
-                      | Left realtimenowerr =>
-                          let newerrors := [ MkPool1Error "Data.Pool.getLocalPool" (show realtimenowerr) Nothing
-                                           , MkPool1Error "Data.Pool.getLocalPool" "couldn't convert Nat to Fin" Nothing
-                                           ]
-                            in Left newerrors # t
-                    newerrors := [MkPool1Error "Data.Pool.getLocalPool" "couldn't convert Nat to Fin" (Just realtimenow')]
+                let newerrors # t := mkPool1Errors "Data.Pool.getLocalPool"
+                                                   "couldn't convert Nat to Fin"
+                                                   t
                   in Left newerrors # t
           sid'''' # t := get localpools sid''' t
         in Right sid'''' # t
@@ -691,25 +690,15 @@ getLocalPool pool@(MkPool1 _ localpools) t =
           sid'        := remInt sid (cast {to=Int} n)
           Just sid''  := sid'
             | Nothing =>
-                let realtimenow    # t := ioToF1 (runElinIO grabRealTime) t
-                    Right realtimenow' := realtimenow
-                      | Left realtimenowerr =>
-                          let newerrors := [ MkPool1Error "Data.Pool.getLocalPool" (show realtimenowerr) Nothing
-                                           , MkPool1Error "Data.Pool.getLocalPool" "division by zero" Nothing
-                                           ]
-                            in Left newerrors # t
-                    newerrors := [MkPool1Error "Data.Pool.getLocalPool" "division by zero" (Just realtimenow')]
+                let newerrors # t := mkPool1Errors "Data.Pool.getLocalPool"
+                                                   "division by zero"
+                                                   t
                   in Left newerrors # t
           Just sid''' := tryNatToFin (cast {to=Nat} sid'')
             | Nothing =>
-                let realtimenow    # t := ioToF1 (runElinIO grabRealTime) t
-                    Right realtimenow' := realtimenow
-                      | Left realtimenowerr =>
-                          let newerrors := [ MkPool1Error "Data.Pool.getLocalPool" (show realtimenowerr) Nothing
-                                           , MkPool1Error "Data.Pool.getLocalPool" "couldn't convert Nat to Fin" Nothing
-                                           ]
-                            in Left newerrors # t
-                    newerrors := [MkPool1Error "Data.Pool.getLocalPool" "couldn't convert Nat to Fin" (Just realtimenow')]
+                let newerrors # t := mkPool1Errors "Data.Pool.getLocalPool"
+                                                   "couldn't convert Nat to Fin"
+                                                   t
                   in Left newerrors # t
           sid'''' # t := get localpools sid''' t
         in Right sid'''' # t
@@ -819,14 +808,10 @@ waitForResource (stripeid, (MkStripe1 striperef)) wid wake t =
   let res    # t := ioToF1 (runElinIO (waitForResource' (MkStripe1 striperef) wid wake)) t
       Right res' := res
         | Left err =>
-            let realtimenow    # t := ioToF1 (runElinIO grabRealTime) t
-                Right realtimenow' := realtimenow
-                  | Left realtimenowerr =>
-                      let newerrors := [ MkStripeError stripeid "Data.Pool.waitForResource" (show realtimenowerr) Nothing
-                                       , MkStripeError stripeid "Data.Pool.waitForResource" (show err) Nothing
-                                       ]
-                        in Left newerrors # t
-                newerrors := [MkStripeError stripeid "Data.Pool.waitForResource" (show err) (Just realtimenow')]
+            let newerrors # t := mkStripeErrors stripeid
+                                                "Data.Pool.waitForResource"
+                                                (show err)
+                                                t
               in Left newerrors # t
     in Right res' # t
   where
@@ -866,14 +851,10 @@ destroyResource (stripeid, (MkStripe1 striperef)) t =
   let res    # t := ioToF1 (runElinIO (destroy (stripeid, (MkStripe1 striperef)))) t
       Right res' := res
         | Left err =>
-            let realtimenow    # t := ioToF1 (runElinIO grabRealTime) t
-                Right realtimenow' := realtimenow
-                  | Left realtimenowerr =>
-                      let newerrors := [ MkStripeError stripeid "Data.Pool.destroyResource" (show realtimenowerr) Nothing
-                                       , MkStripeError stripeid "Data.Pool.destoryResource" (show err) Nothing
-                                       ]
-                        in Left newerrors # t
-                newerrors := [MkStripeError stripeid "Data.Pool.destroyResource" (show err) (Just realtimenow')]
+            let newerrors # t := mkStripeErrors stripeid
+                                                "Data.Pool.destroyResource"
+                                                (show err)
+                                                t
               in Left newerrors # t
       Right ()   := res'
         | Left errs =>
@@ -912,14 +893,10 @@ cleanStripe isstale free (stripeid, (MkStripe1 striperef)) t =
   let res # t := ioToF1 (runElinIO (cleanStripe' (stripeid, (MkStripe1 striperef)))) t
       Right res' := res
         | Left err =>
-            let realtimenow    # t := ioToF1 (runElinIO grabRealTime) t
-                Right realtimenow' := realtimenow
-                  | Left realtimenowerr =>
-                      let newerrors := [ MkStripeError stripeid "Data.Pool.cleanStripe" (show realtimenowerr) Nothing
-                                       , MkStripeError stripeid "Data.Pool.cleanStripe" (show err) Nothing
-                                       ]
-                        in Left newerrors # t
-                newerrors := [MkStripeError stripeid "Data.Pool.cleanStripe" (show err) (Just realtimenow')]
+            let newerrors # t := mkStripeErrors stripeid
+                                                "Data.Pool.cleanStripe"
+                                                (show err)
+                                                t
               in Left newerrors # t
       Right ()   := res'
         | Left errs =>
@@ -1019,17 +996,13 @@ cleanStripeIfNeeded :  (ttl : Clock Duration)
                     -> (Nat, Stripe1 World a)
                     -> F1 World (Either (List StripeError) ())
 cleanStripeIfNeeded ttl free (stripeid, (MkStripe1 striperef)) t =
-  let now    # t := ioToF1 (runElinIO grabMonotonicTime) t
-      Right now' := now
-        | Left err   =>
-            let realtimenow    # t := ioToF1 (runElinIO grabRealTime) t
-                Right realtimenow' := realtimenow
-                  | Left realtimenowerr =>
-                      let newerrors := [ MkStripeError stripeid "Data.Pool.cleanStripeIfNeeded" (show realtimenowerr) Nothing
-                                       , MkStripeError stripeid "Data.Pool.cleanStripeIfNeeded" (show err) Nothing
-                                       ]
-                        in Left newerrors # t
-                newerrors := [MkStripeError stripeid "Data.Pool.cleanStripeIfNeeded" (show err) (Just realtimenow')]
+  let now       # t := ioToF1 (runElinIO grabMonotonicTime) t
+      Right now'    := now
+        | Left err =>
+            let newerrors # t := mkStripeErrors stripeid
+                                                "Data.Pool.cleanStripeIfNeeded"
+                                                (show err)
+                                                t
               in Left newerrors # t
     in cleanStripe (isStale ttl now') free (stripeid, (MkStripe1 striperef)) t
 
@@ -1224,30 +1197,22 @@ takeResource pool@(MkPool1 poolconfig@(MkPoolConfig _ free ttl _ _ _) localpools
             Right (v, lp') # t
           -- create immediately
         | Right (Left ()) =>
-            let res  # t := ioToF1 (runElinIO (createWithCleanup poolconfig (stripeid, stripe1))) t
-                Left err := res
+            let res       # t := ioToF1 (runElinIO (createWithCleanup poolconfig (stripeid, stripe1))) t
+                Left err      := res
                   | Right v =>
                       Right (v, lp') # t
-                realtimenow    # t := ioToF1 (runElinIO grabRealTime) t
-                Right realtimenow' := realtimenow
-                  | Left realtimenowerr =>
-                      let newerrors := [ MkStripeError stripeid "Data.Pool.takeResource" (show realtimenowerr) Nothing
-                                       , MkStripeError stripeid "Data.Pool.takeResource" (show err) Nothing
-                                       ]
-                        in Left (Right newerrors) # t
-                newerrors           := [MkStripeError stripeid "Data.Pool.takeResource" (show err) (Just realtimenow')]
+                newerrors # t := mkStripeErrors stripeid
+                                                "Data.Pool.takeResource"
+                                                (show err)
+                                                t
               in Left (Right newerrors) # t
       wakeresult                                                  # t := waitForResource (stripeid, stripe1) wid wake t
       Right wakeresult'                                               := wakeresult
         | Left errs =>
-            let realtimenow    # t := ioToF1 (runElinIO grabRealTime) t
-                Right realtimenow' := realtimenow
-                  | Left realtimenowerr =>
-                      let newerrors := [ MkStripeError stripeid "Data.Pool.takeResource" (show realtimenowerr) Nothing
-                                       , MkStripeError stripeid "Data.Pool.takeResource" "Data.Pool.waitForResource failed" Nothing
-                                       ]
-                        in Left (Right $ errs ++ newerrors) # t
-                newerrors := [MkStripeError stripeid "Data.Pool.takeResource" "Data.Pool.waitForResource failed" (Just realtimenow')]
+            let newerrors # t := mkStripeErrors stripeid
+                                                "Data.Pool.takeResource"
+                                                "Data.Pool.waitForResource failed"
+                                                t
               in Left (Right $ errs ++ newerrors) # t
       -- need to create
       Create                                                          := wakeresult'
@@ -1255,27 +1220,19 @@ takeResource pool@(MkPool1 poolconfig@(MkPoolConfig _ free ttl _ _ _) localpools
           Deliver v =>
             Right (v, lp') # t
         | Cancelled =>
-            let realtimenow    # t := ioToF1 (runElinIO grabRealTime) t
-                Right realtimenow' := realtimenow
-                  | Left realtimenowerr =>
-                      let newerrors := [ MkStripeError stripeid "Data.Pool.takeResource" (show realtimenowerr) Nothing
-                                       , MkStripeError stripeid "Data.Pool.takeResource" "impossible" Nothing
-                                       ]
-                        in Left (Right newerrors) # t
-                newerrors := [MkStripeError stripeid "Data.Pool.takeResource" "impossible" (Just realtimenow')]
+            let newerrors # t := mkStripeErrors stripeid
+                                                "Data.Pool.takeResource"
+                                                "impossible"
+                                                t
               in Left (Right newerrors) # t
       res                                                         # t := ioToF1 (runElinIO (createWithCleanup poolconfig (stripeid, stripe1))) t
       Left err                                                        := res
         | Right v =>
-            Right (v, lp') # t     
-      realtimenow                                                 # t := ioToF1 (runElinIO grabRealTime) t
-      Right realtimenow'                                              := realtimenow
-        | Left realtimenowerr =>
-            let newerrors := [ MkStripeError stripeid "Data.Pool.takeResource" (show realtimenowerr) Nothing
-                             , MkStripeError stripeid "Data.Pool.takeResource" (show err) Nothing
-                             ]
-              in Left (Right newerrors) # t
-      newerrors                                                       := [MkStripeError stripeid "Data.Pool.takeResource" (show err) (Just realtimenow')]
+            Right (v, lp') # t
+      newerrors                                                   # t := mkStripeErrors stripeid
+                                                                                        "Data.Pool.takeResource"
+                                                                                        (show err)
+                                                                                        t
     in Left (Right newerrors) # t
 
 ||| Safely acquire and use a resource from the pool.
@@ -1327,14 +1284,9 @@ withResource pool@(MkPool1 _ localpools) f t =
   let res     # t := ioToF1 (runElinIO (withResource' pool f)) t
       Right res'  := res
         | Left err =>
-            let realtimenow    # t := ioToF1 (runElinIO grabRealTime) t
-                Right realtimenow' := realtimenow
-                  | Left realtimenowerr =>
-                      let newerrors := [ MkPool1Error "Data.Pool.withResource" (show realtimenowerr) Nothing
-                                       , MkPool1Error "Data.Pool.withResource" (show err) Nothing
-                                       ]
-                        in Left (Left newerrors) # t
-                newerrors := [MkPool1Error "Data.Pool.withResource" (show err) (Just realtimenow')]
+            let newerrors # t := mkPool1Errors "Data.Pool.withResource"
+                                               (show err)
+                                               t
               in Left (Left newerrors) # t
       Right res'' := res'
         | Left errs =>
@@ -1397,14 +1349,9 @@ tryTakeResource pool@(MkPool1 _ localpools) t =
   let res     # t := ioToF1 (runElinIO (tryTakeResource' pool)) t
       Right res'  := res
         | Left err =>
-            let realtimenow    # t := ioToF1 (runElinIO grabRealTime) t
-                Right realtimenow' := realtimenow
-                  | Left realtimenowerr =>
-                      let newerrors := [ MkPool1Error "Data.Pool.tryTakeResource" (show realtimenowerr) Nothing
-                                       , MkPool1Error "Data.Pool.tryTakeResource" (show err) Nothing
-                                       ]
-                        in Left (Left newerrors) # t
-                newerrors := [MkPool1Error "Data.Pool.tryTakeResource" (show err) (Just realtimenow')]
+            let newerrors # t := mkPool1Errors "Data.Pool.tryTakeResource"
+                                               (show err)
+                                               t
               in Left (Left newerrors) # t
       Right res'' := res'
         | Left errs =>
@@ -1512,14 +1459,9 @@ tryWithResource pool@(MkPool1 _ localpools) f t =
   let res     # t := ioToF1 (runElinIO (tryWithResource' pool f)) t
       Right res'  := res
         | Left err =>
-            let realtimenow    # t := ioToF1 (runElinIO grabRealTime) t
-                Right realtimenow' := realtimenow
-                  | Left realtimenowerr =>
-                      let newerrors := [ MkPool1Error "Data.Pool.tryWithResource" (show realtimenowerr) Nothing
-                                       , MkPool1Error "Data.Pool.tryWithResource" (show err) Nothing
-                                       ]
-                        in Left (Left newerrors) # t
-                newerrors := [MkPool1Error "Data.Pool.tryWithResource" (show err) (Just realtimenow')]
+            let newerrors # t := mkPool1Errors "Data.Pool.tryWithResource"
+                                               (show err)
+                                               t
               in Left (Left newerrors) # t
       Right res'' := res'
         | Left errs =>
@@ -1583,7 +1525,7 @@ reserveCapacity (MkStripe1 striperef) t =
           )
     ) t
 
-||| Prime a Stripe by creating one additional resource.
+||| Prime a `Stripe1 World a` by creating one additional resource.
 |||
 ||| Returns:
 ||| - Right True if a resource was successfully created.
@@ -1628,8 +1570,8 @@ primeStripe cfg stripe@(stripeid, _) t =
                 liftIO (freeresource cfg val)
                 restored <- runIO (restoreSize stripe)
                 errs     <- runIO ( mkStripeErrors stripeid
-                                      "Data.Pool.primeStripe"
-                                      (show err)
+                                                   "Data.Pool.primeStripe"
+                                                   (show err)
                                   )
                 case restored of
                   Left restoreerrs =>
@@ -1646,7 +1588,7 @@ primeStripe cfg stripe@(stripeid, _) t =
                   Right ()  =>
                     pure (Right True)
 
-||| Prime the Pool by creating up to count additional resources.
+||| Prime the `Pool1 World n a` by creating up to count additional resources.
 |||
 ||| Resources are distributed across stripes in rounds.
 ||| Each round attempts to create one resource per stripe.
@@ -1709,7 +1651,7 @@ primePoolN count (MkPool1 cfg localpools) t =
                  False =>
                    go fuel remaining' t
 
-||| Prime the Pool to its remaining resource creation capacity.
+||| Prime the `Pool1 World n a` to its remaining resource creation capacity.
 |||
 ||| When called immediately after newPool, eagerly initializes
 ||| the entire Pool.
