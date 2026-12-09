@@ -9,8 +9,6 @@ and channel communication occur outside CAS evaluation.
 > The implementation uses [idris2-ref1](https://github.com/stefan-hoeck/idris2-ref1)
 > and [idris2-elin](https://github.com/stefan-hoeck/idris2-elin),
 > so you may want to familiarize yourself with these two first.
-> CAS is used for state updates, the pool as a whole is not lock-free, since
-> acquisition and channel communication can block.
 
 ## Features
 
